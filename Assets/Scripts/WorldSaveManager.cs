@@ -267,6 +267,9 @@ public sealed class WorldSaveManager : MonoBehaviour
             if (File.Exists(SavePath))
                 File.Delete(SavePath);
             File.Move(temporaryPath, SavePath);
+#if UNITY_WEBGL
+            Application.ExternalEval("_JS_FileSystem_Sync();");
+#endif
             // Debug.Log("Cubeits world saved.");
             return true;
         }
