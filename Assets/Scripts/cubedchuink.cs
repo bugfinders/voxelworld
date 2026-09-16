@@ -33,6 +33,19 @@ public class ChunkedVoxelTerrain : MonoBehaviour
     private readonly Dictionary<Vector3Int, ChestInventory> chestInventories = new Dictionary<Vector3Int, ChestInventory>();
 
     private VoxelInventory inventory;
+    private readonly Dictionary<Vector2Int, GrassGrowthState> grassGrowthProgress = new Dictionary<Vector2Int, GrassGrowthState>();
+
+    private struct GrassGrowthState
+    {
+        public int y;
+        public float elapsedDays;
+
+        public GrassGrowthState(int y, float elapsedDays)
+        {
+            this.y = y;
+            this.elapsedDays = elapsedDays;
+        }
+    }
 
     public const int SIZE_X = 500;
     public const int SIZE_Z = 500;
@@ -40,6 +53,7 @@ public class ChunkedVoxelTerrain : MonoBehaviour
     public const int MAX_HEIGHT = 50;
 
     private const int CHUNK_SIZE = 25;
+    private const float GrassGrowthDays = 1f;
     private const string DIRT_MATERIAL_NAME = "Dirt";
     private const string WOOD_MATERIAL_NAME = "Wood";
     
@@ -93,6 +107,7 @@ public class ChunkedVoxelTerrain : MonoBehaviour
 
         CreateHoverCube();
         GenerateSolidGrid();
+        RebuildGrassGrowthTracking();
         CreateChunks();
         BuildAllChunks();
         Physics.SyncTransforms();
@@ -758,6 +773,7 @@ public class ChunkedVoxelTerrain : MonoBehaviour
         if (wasChest)
             RemoveChestInventory(coordinate);
         inventory.Add(GetDropMaterialIndex(materialIndex));
+        RefreshGrassGrowthColumn(voxelX, voxelZ);
         RebuildVoxelAndNeighbors(voxelX, voxelZ);
     }
 
@@ -817,6 +833,162 @@ public class ChunkedVoxelTerrain : MonoBehaviour
 
         solid[coordinate.x, coordinate.y, coordinate.z] = true;
         voxelMaterials[coordinate.x, coordinate.y, coordinate.z] = materialIndex;
+        RefreshGrassGrowthColumn(coordinate.x, coordinate.z);
+    }
+
+    private void RefreshGrassGrowthColumn(int x, int z)
+    {
+        Vector2Int column = new Vector2Int(x, z);
+        if (!TryGetTopmostDirt(x, z, out int topY))
+        {
+            grassGrowthProgress.Remove(column);
+            return;
+        }
+
+        if (grassGrowthProgress.TryGetValue(column, out GrassGrowthState existingState) && existingState.y == topY)
+            return;
+
+        grassGrowthProgress[column] = new GrassGrowthState(topY, 0f);
+    }
+
+    private void RebuildGrassGrowthTracking()
+    {
+        grassGrowthProgress.Clear();
+        for (int x = 0; x < SIZE_X; x++)
+        for (int z = 0; z < SIZE_Z; z++)
+            RefreshGrassGrowthColumn(x, z);
+    }
+
+    private bool TryGetTopmostDirt(int x, int z, out int topY)
+    {
+        topY = FindSurfaceHeight(x, z);
+        return topY >= MIN_HEIGHT && IsDirtMaterial(voxelMaterials[x, topY, z]);
+    }
+
+    private bool IsDirtMaterial(int materialIndex)
+    {
+        return materials != null && materialIndex >= 0 && materialIndex < materials.Length &&
+               materials[materialIndex] != null && materials[materialIndex].name == DIRT_MATERIAL_NAME;
+    }
+
+    /// <summary>
+    /// Advances the continuous exposure timers for topmost dirt voxels by a fraction of an in-game day.
+    /// </summary>
+    public void AdvanceGrassGrowth(float normalizedDayProgress)
+    {
+        if (!IsInitialized || normalizedDayProgress <= 0f || grassGrowthProgress.Count == 0)
+            return;
+
+        List<Vector2Int> maturedColumns = new List<Vector2Int>();
+        List<Vector2Int> invalidColumns = new List<Vector2Int>();
+        List<KeyValuePair<Vector2Int, GrassGrowthState>> updatedProgress = new List<KeyValuePair<Vector2Int, GrassGrowthState>>();
+        foreach (KeyValuePair<Vector2Int, GrassGrowthState> entry in grassGrowthProgress)
+        {
+            Vector2Int column = entry.Key;
+            GrassGrowthState state = entry.Value;
+            if (!IsSolid(column.x, state.y, column.y) || !IsTopmostDirtAt(column.x, state.y, column.y))
+            {
+                invalidColumns.Add(column);
+                continue;
+            }
+
+            state.elapsedDays += normalizedDayProgress;
+            if (state.elapsedDays >= GrassGrowthDays)
+                maturedColumns.Add(column);
+            else
+                updatedProgress.Add(new KeyValuePair<Vector2Int, GrassGrowthState>(column, state));
+        }
+
+        for (int i = 0; i < invalidColumns.Count; i++)
+            grassGrowthProgress.Remove(invalidColumns[i]);
+        for (int i = 0; i < updatedProgress.Count; i++)
+            grassGrowthProgress[updatedProgress[i].Key] = updatedProgress[i].Value;
+
+        for (int i = 0; i < maturedColumns.Count; i++)
+        {
+            Vector2Int column = maturedColumns[i];
+            if (!grassGrowthProgress.TryGetValue(column, out GrassGrowthState state) ||
+                !IsSolid(column.x, state.y, column.y) || !IsTopmostDirtAt(column.x, state.y, column.y))
+            {
+                grassGrowthProgress.Remove(column);
+                RefreshGrassGrowthColumn(column.x, column.y);
+                continue;
+            }
+
+            voxelMaterials[column.x, state.y, column.y] = grassMaterialIndex;
+            grassGrowthProgress.Remove(column);
+            RebuildVoxelAndNeighbors(column.x, column.y);
+        }
+    }
+
+    private bool IsTopmostDirtAt(int x, int y, int z)
+    {
+        return FindSurfaceHeight(x, z) == y && IsDirtMaterial(voxelMaterials[x, y, z]);
+    }
+
+    /// <summary>
+    /// Writes in-progress grass growth timers for topmost dirt columns.
+    /// </summary>
+    public int WriteGrassGrowthState(BinaryWriter writer)
+    {
+        if (!IsInitialized)
+            throw new InvalidOperationException("Voxel terrain is not initialized.");
+
+        List<KeyValuePair<Vector2Int, GrassGrowthState>> validEntries = new List<KeyValuePair<Vector2Int, GrassGrowthState>>();
+        foreach (KeyValuePair<Vector2Int, GrassGrowthState> entry in grassGrowthProgress)
+        {
+            Vector2Int column = entry.Key;
+            GrassGrowthState state = entry.Value;
+            if (state.elapsedDays >= 0f && state.elapsedDays < GrassGrowthDays && IsTopmostDirtAt(column.x, state.y, column.y))
+                validEntries.Add(entry);
+        }
+
+        writer.Write(validEntries.Count);
+        for (int i = 0; i < validEntries.Count; i++)
+        {
+            Vector2Int column = validEntries[i].Key;
+            GrassGrowthState state = validEntries[i].Value;
+            writer.Write(column.x);
+            writer.Write(state.y);
+            writer.Write(column.y);
+            writer.Write(state.elapsedDays);
+        }
+
+        return validEntries.Count;
+    }
+
+    /// <summary>
+    /// Reads and validates in-progress grass growth timers after the voxel grid has been restored.
+    /// </summary>
+    public bool ReadGrassGrowthState(BinaryReader reader)
+    {
+        if (!IsInitialized)
+            return false;
+
+        int entryCount = reader.ReadInt32();
+        if (entryCount < 0 || entryCount > SIZE_X * SIZE_Z)
+            return false;
+
+        Dictionary<Vector2Int, GrassGrowthState> loadedProgress = new Dictionary<Vector2Int, GrassGrowthState>(entryCount);
+        for (int i = 0; i < entryCount; i++)
+        {
+            int x = reader.ReadInt32();
+            int y = reader.ReadInt32();
+            int z = reader.ReadInt32();
+            float elapsedDays = reader.ReadSingle();
+            Vector2Int column = new Vector2Int(x, z);
+            if (x < 0 || x >= SIZE_X || z < 0 || z >= SIZE_Z || y < MIN_HEIGHT || y > MAX_HEIGHT ||
+                elapsedDays < 0f || elapsedDays >= GrassGrowthDays || loadedProgress.ContainsKey(column) ||
+                !IsTopmostDirtAt(x, y, z))
+                return false;
+
+            loadedProgress.Add(column, new GrassGrowthState(y, elapsedDays));
+        }
+
+        grassGrowthProgress.Clear();
+        foreach (KeyValuePair<Vector2Int, GrassGrowthState> entry in loadedProgress)
+            grassGrowthProgress.Add(entry.Key, entry.Value);
+        return true;
     }
 
     private void RebuildVoxelAndNeighbors(int voxelX, int voxelZ)
@@ -923,12 +1095,14 @@ public class ChunkedVoxelTerrain : MonoBehaviour
     /// <summary>
     /// Writes the current voxel grid in x/y/z order using zero for empty cells and material index plus one for solid cells.
     /// </summary>
-    public void WriteVoxelState(BinaryWriter writer)
+    public int WriteVoxelState(BinaryWriter writer)
     {
         if (!IsInitialized)
             throw new InvalidOperationException("Voxel terrain is not initialized.");
         if (materials == null || materials.Length > byte.MaxValue)
             throw new InvalidDataException("The material count cannot be represented by the save format.");
+
+        int usedVoxelCount = 0;
 
         for (int x = 0; x < SIZE_X; x++)
         for (int y = 0; y <= MAX_HEIGHT; y++)
@@ -940,18 +1114,22 @@ public class ChunkedVoxelTerrain : MonoBehaviour
                 continue;
             }
 
+            usedVoxelCount++;
             int materialIndex = voxelMaterials[x, y, z];
             if (materialIndex < 0 || materialIndex >= materials.Length || materialIndex >= byte.MaxValue)
                 throw new InvalidDataException("The voxel grid contains an invalid material index.");
             writer.Write((byte)(materialIndex + 1));
         }
+
+        return usedVoxelCount;
     }
 
     /// <summary>
     /// Reads and applies a complete voxel grid, then rebuilds every chunk mesh.
     /// </summary>
-    public bool ReadVoxelState(BinaryReader reader, int width, int height, int depth)
+    public bool ReadVoxelState(BinaryReader reader, int width, int height, int depth, out int usedVoxelCount)
     {
+        usedVoxelCount = 0;
         if (!IsInitialized || width != SIZE_X || height != MAX_HEIGHT + 1 || depth != SIZE_Z || materials == null || materials.Length > byte.MaxValue)
             return false;
 
@@ -974,10 +1152,13 @@ public class ChunkedVoxelTerrain : MonoBehaviour
         for (int z = 0; z < SIZE_Z; z++)
         {
             byte encodedMaterial = encodedState[offset++];
+            if (encodedMaterial != 0)
+                usedVoxelCount++;
             solid[x, y, z] = encodedMaterial != 0;
             voxelMaterials[x, y, z] = encodedMaterial == 0 ? 0 : encodedMaterial - 1;
         }
 
+        RebuildGrassGrowthTracking();
         BuildAllChunks();
         return true;
     }

@@ -10,7 +10,7 @@ using UnityEngine.SceneManagement;
 public sealed class WorldSaveManager : MonoBehaviour
 {
     private const int SaveMagic = 0x43554245;
-    private const int SaveVersion = 6;
+    private const int SaveVersion = 7;
     private const int MaxHarvestedItemCount = 10000;
     private const string SaveFileName = "cubeits_world.save";
     private const float DefaultTimeOfDay = 0.25f;
@@ -66,6 +66,10 @@ public sealed class WorldSaveManager : MonoBehaviour
     public static string SavePath => Path.Combine(Application.persistentDataPath, SaveFileName);
 
     public bool IsReady => isReady;
+    public static event Action<string> WorldOperationCompleted;
+    public int LastSavedVoxelCount { get; private set; }
+    public int LastLoadedVoxelCount { get; private set; }
+
     public static bool HasSaveFile()
     {
         return File.Exists(SavePath) && new FileInfo(SavePath).Length > 0;
@@ -127,7 +131,9 @@ public sealed class WorldSaveManager : MonoBehaviour
             SetTimeOfDay(DebugMidnightTime);
 
         float duration = Mathf.Max(MinimumDayDurationSeconds, dayDurationSeconds);
-        timeOfDay = Mathf.Repeat(timeOfDay + Time.deltaTime / duration, 1f);
+        float normalizedDayProgress = Time.deltaTime / duration;
+        timeOfDay = Mathf.Repeat(timeOfDay + normalizedDayProgress, 1f);
+        terrain.AdvanceGrassGrowth(normalizedDayProgress);
         ApplyLighting();
     }
 
@@ -234,6 +240,7 @@ public sealed class WorldSaveManager : MonoBehaviour
             return false;
 
         string temporaryPath = SavePath + ".tmp";
+        int voxelCount = 0;
         try
         {
             using (FileStream stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -245,7 +252,7 @@ public sealed class WorldSaveManager : MonoBehaviour
                 writer.Write(ChunkedVoxelTerrain.MAX_HEIGHT + 1);
                 writer.Write(ChunkedVoxelTerrain.SIZE_Z);
                 writer.Write(terrain.WorldSeed);
-                terrain.WriteVoxelState(writer);
+                voxelCount = terrain.WriteVoxelState(writer);
                 WriteVector3(writer, player.position);
                 WriteVector3(writer, player.eulerAngles);
                 if (playerCamera != null)
@@ -261,6 +268,7 @@ public sealed class WorldSaveManager : MonoBehaviour
                 writer.Write(timeOfDay);
                 WriteInventory(writer, terrain.Inventory);
                 terrain.WriteChestInventories(writer);
+                terrain.WriteGrassGrowthState(writer);
                 writer.Flush();
             }
 
@@ -270,7 +278,8 @@ public sealed class WorldSaveManager : MonoBehaviour
 #if UNITY_WEBGL
             Application.ExternalEval("_JS_FileSystem_Sync();");
 #endif
-            // Debug.Log("Cubeits world saved.");
+            LastSavedVoxelCount = voxelCount;
+            WorldOperationCompleted?.Invoke($"World saved. {voxelCount:N0} used voxels saved.");
             return true;
         }
         catch (Exception exception)
@@ -289,6 +298,7 @@ public sealed class WorldSaveManager : MonoBehaviour
 
         try
         {
+            int voxelCount = 0;
             using (System.IO.FileStream stream = new System.IO.FileStream(SavePath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read))
             using (BinaryReader reader = new BinaryReader(stream))
             {
@@ -296,7 +306,7 @@ public sealed class WorldSaveManager : MonoBehaviour
                     throw new InvalidDataException("Invalid save file.");
 
                 int savedVersion = reader.ReadInt32();
-                if (savedVersion != 3 && savedVersion != 4 && savedVersion != 5 && savedVersion != SaveVersion)
+                if (savedVersion < 3 || savedVersion > SaveVersion)
                     throw new InvalidDataException("Unsupported save version.");
 
                 int width = reader.ReadInt32();
@@ -307,7 +317,7 @@ public sealed class WorldSaveManager : MonoBehaviour
 
                 int savedSeed = reader.ReadInt32();
                 terrain.SetWorldSeed(savedSeed);
-                if (!terrain.ReadVoxelState(reader, width, height, depth))
+                if (!terrain.ReadVoxelState(reader, width, height, depth, out voxelCount))
                     throw new InvalidDataException("Voxel data is invalid.");
 
                 player.position = ReadVector3(reader);
@@ -322,14 +332,17 @@ public sealed class WorldSaveManager : MonoBehaviour
                 if (savedVersion >= 6)
                     SetTimeOfDay(reader.ReadSingle());
                 ReadInventory(reader, terrain.Inventory, savedVersion >= 4);
-                if (savedVersion >= SaveVersion)
+                if (savedVersion >= 6)
                     terrain.ReadChestInventories(reader);
+                if (savedVersion >= SaveVersion && !terrain.ReadGrassGrowthState(reader))
+                    throw new InvalidDataException("Save contains invalid grass growth state.");
                 VoxelPlayerController playerController = player.GetComponent<VoxelPlayerController>();
                 if (playerController != null)
                     playerController.SyncLookToTransforms();
             }
 
-            // Debug.Log("Cubeits world loaded.");
+            LastLoadedVoxelCount = voxelCount;
+            WorldOperationCompleted?.Invoke($"World loaded. {voxelCount:N0} used voxels loaded.");
             return true;
         }
         catch (Exception exception)

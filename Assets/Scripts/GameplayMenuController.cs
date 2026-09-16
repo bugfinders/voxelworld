@@ -49,6 +49,7 @@ public sealed class GameplayMenuController : MonoBehaviour
         sensitivitySlider.RegisterValueChangedCallback(OnSettingsChanged);
         fullscreenToggle.RegisterValueChangedCallback(OnSettingsChanged);
         LoadSettingsIntoControls();
+        WorldSaveManager.WorldOperationCompleted += OnWorldOperationCompleted;
         SetMenuVisible(false);
         SetGameplayCursor();
     }
@@ -60,6 +61,7 @@ public sealed class GameplayMenuController : MonoBehaviour
         if (newButton != null) newButton.clicked -= NewGame;
         if (settingsButton != null) settingsButton.clicked -= OpenSettings;
         if (closeSettingsButton != null) closeSettingsButton.clicked -= CloseSettings;
+        WorldSaveManager.WorldOperationCompleted -= OnWorldOperationCompleted;
         Time.timeScale = 1f;
     }
 
@@ -111,9 +113,15 @@ public sealed class GameplayMenuController : MonoBehaviour
     private void SaveGame()
     {
         if (saveManager != null && saveManager.SaveWorld())
-            statusLabel.text = "World saved.";
+            statusLabel.text = $"World saved. {saveManager.LastSavedVoxelCount:N0} voxels saved.";
         else
             statusLabel.text = "The world is still initializing.";
+    }
+
+    private void OnWorldOperationCompleted(string message)
+    {
+        if (statusLabel != null)
+            statusLabel.text = message;
     }
 
     private void NewGame()
